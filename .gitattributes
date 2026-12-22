@@ -1,1 +1,3 @@
 * text=auto eol=lf
+test-harness/tests/resources/mustache-spec/*.json -text
+test-harness/tests/resources/mustache-spec/LICENSE -text

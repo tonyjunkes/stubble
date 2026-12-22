@@ -1,4 +1,13 @@
 component displayname="ContextResolver" {
+	/**
+	 * Search outward for the first path segment, then follow the remaining segments only
+	 * within that value. A retained null masks outer values. The result distinguishes a
+	 * missing name from a blank value.
+	 *
+	 * @name Lookup path or a single dot for the current context.
+	 * @contextStack Contexts ordered from the root to the innermost section.
+	 * @nameParts Optional precomputed path segments from the compiler.
+	 */
 	public struct function lookup(
 		required string name,
 		required array contextStack,
@@ -16,70 +25,66 @@ component displayname="ContextResolver" {
 
 		var parts = arguments.nameParts;
 		if (arrayLen(parts) == 0) {
-			parts = _buildNameParts(arguments.name);
+			parts = listToArray(arguments.name, ".");
 		}
 
-		if (arrayLen(parts) == 1) {
-			for (var i = stackCount; i >= 1; i--) {
-				var resolved = _resolvePath(stack[i], parts);
-				if (resolved.found) {
-					return resolved;
-				}
-			}
-
-			return { found: false, value: "" };
-		}
-
-		var firstPart = [parts[1]];
-		var remainingParts = arraySlice(parts, 2, arrayLen(parts) - 1);
-
+		var firstPart = arrayLen(parts) == 1 ? parts : [parts[1]];
 		for (var i = stackCount; i >= 1; i--) {
 			var resolved = _resolvePath(stack[i], firstPart);
 			if (resolved.found) {
-				if (isNull(resolved.value)) {
-					return { found: false, value: "" };
+				if (arrayLen(parts) == 1) {
+					return resolved;
 				}
-
-				return _resolvePath(resolved.value, remainingParts);
+				return _resolvePath(resolved.value, arraySlice(parts, 2, arrayLen(parts) - 1));
 			}
 		}
 
 		return { found: false, value: "" };
 	}
 
-	private array function _buildNameParts(required string name) {
-		if (arguments.name == ".") {
-			return ["."];
-		}
-
-		if (find(".", arguments.name) == 0) {
-			return [arguments.name];
-		}
-
-		return listToArray(arguments.name, ".");
-	}
-
+	/**
+	 * Follow a path within one context. A retained null at the final segment resolves to
+	 * blank, while a null before the end stops traversal.
+	 *
+	 * @context Starting value for this lookup.
+	 * @parts Ordered field names or one-based array indices.
+	 */
 	private struct function _resolvePath(required any context, required array parts) {
 		var current = arguments.context;
 
 		for (var i = 1; i <= arrayLen(arguments.parts); i++) {
 			var key = arguments.parts[i];
 
-			if (isStruct(current) && structKeyExists(current, key)) {
+			if (isStruct(current) && !isObject(current)) {
+				if (structKeyExists(current, key)) {
+					if (isNull(current[key])) {
+						return { found: i == arrayLen(arguments.parts), value: "" };
+					}
+					current = current[key];
+					continue;
+				}
+				if (_retainsNull(current, key)) {
+					return { found: i == arrayLen(arguments.parts), value: "" };
+				}
+			}
+
+			if (isArray(current)) {
+				var size = arrayLen(current);
+				if (len(key) > len(size) || !reFind("^[1-9][0-9]*$", key) || key > size) {
+					return { found: false, value: "" };
+				}
+				if (!arrayIsDefined(current, key) || isNull(current[key])) {
+					return { found: i == arrayLen(arguments.parts), value: "" };
+				}
 				current = current[key];
 				continue;
 			}
 
-			if (isArray(current) && isNumeric(key)) {
-				var index = val(key);
-				if (index >= 1 && index <= arrayLen(current)) {
-					current = current[index];
-					continue;
-				}
-			}
-
 			var dynamicStep = _resolveDynamicPathStep(current, key);
 			if (dynamicStep.found) {
+				if (isNull(dynamicStep.value)) {
+					return { found: i == arrayLen(arguments.parts), value: "" };
+				}
 				current = dynamicStep.value;
 				continue;
 			}
@@ -90,95 +95,74 @@ component displayname="ContextResolver" {
 		return { found: true, value: current };
 	}
 
+	/**
+	 * Check whether the engine preserved a null key that structKeyExists could not see. A
+	 * missing key permits fallback to an outer context.
+	 *
+	 * @data Struct being searched.
+	 * @key Field name to check using the case rules of the struct.
+	 */
+	private boolean function _retainsNull(required struct data, required string key) {
+		// Lucee and BoxLang CFML expose retained nulls through the native map.
+		// Never dispatch a containsKey function supplied by the template data.
+		if (structKeyExists(server, "lucee") && !structKeyExists(arguments.data, "containsKey")) {
+			return arguments.data.containsKey(arguments.key);
+		}
+		if (structKeyExists(server, "boxlang") && !structKeyExists(server, "lucee")) {
+			return false;
+		}
+		// Adobe can retain a key in the enumeration while hiding it from both existence checks.
+		var keys = structKeyArray(arguments.data);
+		return !structKeyExists(server, "lucee") && structIsCaseSensitive(arguments.data)
+			? arrayFind(keys, arguments.key) > 0
+			: arrayFindNoCase(keys, arguments.key) > 0;
+	}
+
+	/**
+	 * Read a public CFC field or a zero-argument getX or isX accessor, in that order.
+	 * Explicit closures remain callable as lambdas. Unrelated methods stay hidden.
+	 *
+	 * @current Candidate object at the current path segment.
+	 * @key Field name used to derive accessor names.
+	 */
 	private struct function _resolveDynamicPathStep(required any current, required string key) {
 		var defaultResult = { found: false, value: "" };
 
-		if (
-			isSimpleValue(arguments.current) ||
-			isArray(arguments.current) ||
-			(isStruct(arguments.current) && !isObject(arguments.current))
-		) {
-			return defaultResult;
-		}
-
-		if (!isObject(arguments.current)) {
+		// Only CFCs expose structured component metadata. Never probe Java members.
+		if (!isObject(arguments.current) || !isStruct(getMetadata(arguments.current))) {
 			return defaultResult;
 		}
 
 		if (structKeyExists(arguments.current, arguments.key)) {
-			return { found: true, value: arguments.current[arguments.key] };
-		}
-
-		return _resolveObjectAccessor(arguments.current, arguments.key);
-	}
-
-	private struct function _resolveObjectAccessor(required any current, required string key) {
-		var defaultResult = { found: false, value: "" };
-		var accessorMethodNames = _buildAccessorMethodNames(arguments.key);
-		var metadata = getMetadata(arguments.current);
-
-		if (isStruct(metadata)) {
-			if (structKeyExists(metadata, "functions") && isArray(metadata.functions)) {
-				for (var fn in metadata.functions) {
-					if (
-						isStruct(fn) &&
-						structKeyExists(fn, "name") &&
-						(
-							compareNoCase(fn.name, accessorMethodNames[1]) == 0 ||
-							compareNoCase(fn.name, accessorMethodNames[2]) == 0
-						)
-					) {
-						var parameters = structKeyExists(fn, "parameters") && isArray(fn.parameters) ? fn.parameters : [];
-						if (arrayLen(parameters) == 0) {
-							return {
-								found: true,
-								value: _invokeObjectMethod(arguments.current, fn.name)
-							};
-						}
-					}
-				}
+			if (isNull(arguments.current[arguments.key])) {
+				return { found: true, value: "" };
+			}
+			var member = arguments.current[arguments.key];
+			if (!isCustomFunction(member) || _isExplicitLambda(getMetadata(member))) {
+				return { found: true, value: member };
 			}
 		}
 
-		try {
-			var methods = arguments.current.getClass().getMethods();
-			for (var method in methods) {
-				var methodName = method.getName();
-				if (
-					(
-						compareNoCase(methodName, accessorMethodNames[1]) == 0 ||
-						compareNoCase(methodName, accessorMethodNames[2]) == 0
-					) &&
-					method.getParameterCount() == 0
-				) {
-					return {
-						found: true,
-						value: method.invoke(arguments.current, [])
-					};
-				}
+		// Inspect the actual public function, including inherited and generated getters.
+		for (var methodName in ["get" & arguments.key, "is" & arguments.key]) {
+			if (!structKeyExists(arguments.current, methodName)) {
+				continue;
 			}
-
-			var field = arguments.current.getClass().getField(arguments.key);
-			return {
-				found: true,
-				value: field.get(arguments.current)
-			};
-		} catch (any e) {
-			return defaultResult;
+			var getter = arguments.current[methodName];
+			if (!isCustomFunction(getter)) {
+				continue;
+			}
+			var fn = getMetadata(getter);
+			if (!_isExplicitLambda(fn) && fn.access == "public" && !arrayLen(fn.parameters)) {
+				return { found: true, value: invoke(arguments.current, methodName, {}) };
+			}
 		}
+		return defaultResult;
 	}
 
-	private any function _invokeObjectMethod(required any current, required string methodName) {
-		return invoke(arguments.current, arguments.methodName, {});
-	}
-
-	private array function _buildAccessorMethodNames(required string key) {
-		var normalizedKey = trim(arguments.key);
-		if (!len(normalizedKey)) {
-			return ["", ""];
-		}
-
-		var accessorSuffix = uCase(left(normalizedKey, 1)) & mid(normalizedKey, 2, len(normalizedKey) - 1);
-		return ["get" & accessorSuffix, "is" & accessorSuffix];
+	private boolean function _isExplicitLambda(required struct info) {
+		// Lucee reports arrow functions as closures only in function metadata.
+		return (structKeyExists(arguments.info, "closure") && arguments.info.closure)
+			|| (structKeyExists(arguments.info, "lambda") && arguments.info.lambda);
 	}
 }

@@ -5,34 +5,45 @@ component extends="testbox.system.BaseSpec" {
 	function run( testResults, testBox ){
 		describe( "Stubble file templates", function(){
 			beforeEach( function(){
-				variables.stubble = createObject( "component", "models.Stubble" );
+				variables.stubble = new models.Stubble();
 			} );
 
-			it( "tokenizes and parses syntax from mustache files", function(){
-				var template = trim( readTemplateFixture( "SyntaxValid.mustache" ) );
-				var tokens   = variables.stubble.tokenize( template );
-				var ast      = variables.stubble.parse( tokens, template );
+			it( "reuses application-loaded source with fresh data and partials", function(){
+				var source = trim( readTemplateFixture( "FileTemplateMain.mustache" ) );
+				var compiled = variables.stubble.compile( source );
+				var data = { name: "Ada" };
+				var partials = { body: "[{{name}}]" };
 
-				expect( tokens ).toHaveLength( 11 );
-				expect( tokens[ 4 ].type ).toBe( "section_start" );
-				expect( tokens[ 4 ].name ).toBe( "items" );
-				expect( tokens[ 7 ].type ).toBe( "inverted_start" );
-				expect( tokens[ 11 ].type ).toBe( "partial" );
-				expect( tokens[ 11 ].name ).toBe( "itemPartial" );
-
-				expect( ast ).toHaveLength( 7 );
-				expect( ast[ 4 ].type ).toBe( "section" );
-				expect( ast[ 4 ].children[ 1 ].name ).toBe( "." );
-				expect( ast[ 5 ].type ).toBe( "inverted" );
-				expect( ast[ 7 ].type ).toBe( "partial" );
+				expect( compiled.render( data, partials ) ).toBeWithCase( "Header|[Ada]|Footer" );
+				expect( compiled.render( data, partials ) ).toBeWithCase( variables.stubble.render( source, data, partials ) );
+				expect( compiled.render( { name: "Bo" }, { body: "({{name}})" } ) ).toBeWithCase( "Header|(Bo)|Footer" );
+				expect( compiled.render() ).toBeWithCase( "Header||Footer" );
+				expect( compiled.render( partials = partials ) ).toBeWithCase( "Header|[]|Footer" );
 			} );
 
-			it( "throws tokenizer errors for invalid mustache template files", function(){
+			it( "validates source at compilation without render data", function(){
+				var invalid = readTemplateFixture( "SyntaxInvalid.mustache" );
+				expect( function(){
+					variables.stubble.compile( invalid );
+				} ).toThrow( type = "Stubble.SyntaxException" );
+				expect( function(){
+					variables.stubble.compile( "{{##a}}{{/b}}" );
+				} ).toThrow( type = "Stubble.SyntaxException" );
+			} );
+
+			it( "renders sections and a partial from a compiled file", function(){
+				var compiled = variables.stubble.compile( trim( readTemplateFixture( "SyntaxValid.mustache" ) ) );
+				var partials = { itemPartial: "!" };
+				expect( compiled.render( { name: "Ada", items: [ "X", "Y" ] }, partials ) ).toBeWithCase( "Hello Ada XY !" );
+				expect( compiled.render( { name: "Ada" }, partials ) ).toBeWithCase( "Hello Ada none !" );
+			} );
+
+			it( "throws syntax errors for invalid mustache template files", function(){
 				var template = trim( readTemplateFixture( "SyntaxInvalid.mustache" ) );
 
 				expect( function(){
 					variables.stubble.render( template, {} );
-				} ).toThrow( type = "Stubble.TokenizerUnclosedTagException" );
+				} ).toThrow( type = "Stubble.SyntaxException" );
 			} );
 
 			it( "renders nested partial inclusions from mustache files", function(){
@@ -46,7 +57,7 @@ component extends="testbox.system.BaseSpec" {
 					}
 				);
 
-				expect( output ).toBe( "Header|Name: Ada [Engineer]|Footer" );
+				expect( output ).toBeWithCase( "Header|Name: Ada [Engineer]|Footer" );
 			} );
 		} );
 	}

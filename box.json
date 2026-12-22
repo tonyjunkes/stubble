@@ -1,6 +1,6 @@
 {
     "name":"stubble",
-    "version":"1.0.0",
+    "version":"2.0.0",
     "author":"Tony Junkes",
     "homepage":"https://github.com/tonyjunkes/stubble",
     "documentation":"https://github.com/tonyjunkes/stubble",
@@ -27,12 +27,14 @@
     "dependencies":{},
     "devDependencies":{},
     "ignore":[
-        "**/.*",
-        "test-harness",
-        "docs/**/*.*",
-        "server*.json",
-        "examples",
-        "*.md"
+        "**",
+        "!/models/",
+        "!/helpers/",
+        "!/ModuleConfig.cfc",
+        "!/box.json",
+        "!/LICENSE",
+        "!/README.md",
+        "!/SKILL.md"
     ],
     "scripts":{
         "install:dependencies":"install && cd test-harness && install"
