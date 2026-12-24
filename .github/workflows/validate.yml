@@ -59,6 +59,11 @@ jobs:
           if [[ "${{ matrix.cfengine }}" == lucee@8 || "${{ matrix.cfengine }}" == lucee@be ]]; then
             export BOX_CONFIG_MODULESEXCLUDE='["commandbox-cfconfig"]'
           fi
+          # ColdBox 8 uses a computed key in ModuleService's param statement.
+          # Lucee 9 disables these expressions by default. Limit this to the advisory server.
+          if [[ "${{ matrix.cfengine }}" == lucee@be ]]; then
+            export LUCEE_VARIABLE_NAME_EXPRESSIONS=true
+          fi
           # Each job has its own checkout. Keep engine-specific dependencies here.
           engine="${{ matrix.cfengine }}"
           case "$engine" in

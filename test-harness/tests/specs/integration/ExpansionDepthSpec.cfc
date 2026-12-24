@@ -1,6 +1,19 @@
 component extends="testbox.system.BaseSpec" {
 	function run(){
 		describe( "Active expansion depth", function(){
+			it( "renders deep expansions without consuming the JVM call stack", function(){
+				var engine = new models.Stubble( maxExpansionDepth = 256 );
+				var partials = { leaf: "done" };
+				for ( var i = 256; i >= 1; i-- ) {
+					partials[ "p" & i ] = i == 256 ? "ok" : "{{>p" & (i + 1) & "}}";
+				}
+				var compiled = engine.compile( "{{>p1}}:{{>leaf}}" );
+				expect( compiled.render( {}, partials ) ).toBeWithCase( "ok:done" );
+				partials.p256 = "{{>leaf}}";
+				expect( function(){ compiled.render( {}, partials ); } )
+					.toThrow( type = "Stubble.ExpansionDepthException", regex = "for 'leaf' in 'p256'" );
+			} );
+
 			it( "reports the defining source of an override and an indented default block", function(){
 				var engine = new models.Stubble( maxExpansionDepth = 1 );
 				var partials = { p: "{{$b}}{{/b}}", q: "x", o: "one#chr(10)#two#chr(10)#  {{$b}}#chr(10)#    title#chr(13)##chr(10)#    {{>q}}#chr(10)#  {{/b}}#chr(10)#" };

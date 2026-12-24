@@ -40,53 +40,40 @@ component {
 	// --- Rendering ---
 
 	/**
-	 * Render a branch and restore the context stack to its entry depth even when a provider
-	 * or lambda throws.
+	 * Keep expansion depth on the traversal stack, independent of JVM stack size.
+	 * Each frame owns its source and depth. Sections share their enclosing state.
 	 *
-	 * @nodes Nodes to visit in source order.
-	 * @state Render state shared with the caller.
+	 * @nodes Compiled root nodes.
+	 * @state Fresh state for this render, discarded on success or failure.
 	 */
 	private string function _renderNodes(required array nodes, required struct state) {
-		var contexts = arguments.state.contextStack;
-		var initialDepth = arrayLen(contexts);
-
-		try {
-			return _walk(arguments.nodes, arguments.state);
-		} finally {
-			_restoreContexts(arguments.state, initialDepth);
-		}
-	}
-
-	private void function _restoreContexts(required struct state, required numeric initialDepth) {
-		while (arrayLen(arguments.state.contextStack) > arguments.initialDepth) {
-			arrayDeleteAt(arguments.state.contextStack, arrayLen(arguments.state.contextStack));
-		}
-	}
-
-	/**
-	 * Use explicit frames for sections and simple blocks so ordinary nesting does not
-	 * consume expansion depth. Return the accumulated output in source order.
-	 *
-	 * @nodes Nodes for the first traversal frame.
-	 * @state Current lookup stack, expansion depth and inheritance context.
-	 */
-	private string function _walk(required array nodes, required struct state) {
-		// Adobe copies arrays assigned to locals. Mutate the shared stacks through their owning structs.
-		var traversal = { frames: [{ nodes: arguments.nodes, nextNode: 1 }], outputChunks: [] };
+		var traversal = { frames: [{ nodes: arguments.nodes, nextNode: 1, state: arguments.state }], output: { chunks: [] } };
 		while (arrayLen(traversal.frames)) {
 			var frame = traversal.frames[arrayLen(traversal.frames)];
+			var active = frame.state;
 			if (frame.nextNode > arrayLen(frame.nodes)) {
 				// Reuse one frame for every item in a list section.
 				if (structKeyExists(frame, "items")) {
-					arrayDeleteAt(arguments.state.contextStack, arrayLen(arguments.state.contextStack));
+					arrayDeleteAt(active.contextStack, arrayLen(active.contextStack));
 					if (frame.item < frame.itemCount) {
 						frame.item = frame.item + 1;
-						arrayAppend(arguments.state.contextStack, _sectionItem(frame));
+						arrayAppend(active.contextStack, _sectionItem(frame));
 						frame.nextNode = 1;
 						continue;
 					}
 				}
 				arrayDeleteAt(traversal.frames, arrayLen(traversal.frames));
+				if (structKeyExists(frame, "outerOutput")) {
+					var text = arrayToList(traversal.output.chunks, "");
+					traversal.output = frame.outerOutput;
+					if (structKeyExists(frame, "inclusion")) {
+						_enterInclusion(frame.inclusion, frame.caller, traversal, text);
+					} else if (structKeyExists(frame, "lineBreak")) {
+						arrayAppend(traversal.output.chunks, len(text) ? text & frame.lineBreak : "");
+					} else {
+						arrayAppend(traversal.output.chunks, _escapeHtml(text));
+					}
+				}
 				continue;
 			}
 
@@ -94,41 +81,42 @@ component {
 			frame.nextNode = frame.nextNode + 1;
 			switch (node.type) {
 				case "text":
-					arrayAppend(traversal.outputChunks, node.value);
+					arrayAppend(traversal.output.chunks, node.value);
 					break;
 
 				case "variable":
 				case "unescaped":
-					var lookup = variables._contextResolver.lookup(node.name, arguments.state.contextStack, node.nameParts);
+					var lookup = variables._contextResolver.lookup(node.name, active.contextStack, node.nameParts);
 					if (!lookup.found) {
 						break;
 					}
 
 					var value = lookup.value;
 					if (isCustomFunction(value)) {
-						value = _invokeVariableLambda(value, arguments.state, node);
+						_enterLambda(value, node, active, traversal);
+						break;
 					}
 
 					var renderedValue = _toString(value);
 					if (node.type == "variable") {
-						arrayAppend(traversal.outputChunks, _escapeHtml(renderedValue));
+						arrayAppend(traversal.output.chunks, _escapeHtml(renderedValue));
 					} else {
-						arrayAppend(traversal.outputChunks, renderedValue);
+						arrayAppend(traversal.output.chunks, renderedValue);
 					}
 					break;
 
 				case "partial":
 				case "parent":
-					arrayAppend(traversal.outputChunks, _renderInclusion(node, arguments.state));
+					_enterInclusion(node, active, traversal);
 					break;
 
 				case "block":
-					arrayAppend(traversal.outputChunks, _renderBlock(node, arguments.state, traversal));
+					_enterBlock(node, active, traversal);
 					break;
 
 				case "section":
 				case "inverted":
-					_enterSection(node, arguments.state, traversal);
+					_enterSection(node, active, traversal);
 					break;
 
 				default:
@@ -136,32 +124,7 @@ component {
 			}
 		}
 
-		return arrayToList(traversal.outputChunks, "");
-	}
-
-	/**
-	 * Resolve a literal or dynamic inclusion name for this render. A callable dynamic value
-	 * follows interpolation lambda rules. Missing or empty names skip the inclusion.
-	 *
-	 * @node Compiled partial or parent tag.
-	 * @state Current contexts and expansion depth for dynamic lookup.
-	 */
-	private struct function _resolvePartialName(required struct node, required struct state) {
-		if (!structKeyExists(arguments.node, "dynamicName")) {
-			return { found: true, name: arguments.node.name };
-		}
-
-		var lookup = variables._contextResolver.lookup(
-			arguments.node.dynamicName, arguments.state.contextStack, arguments.node.nameParts
-		);
-		if (!lookup.found || isNull(lookup.value)) {
-			return { found: false, name: "" };
-		}
-
-		var name = isCustomFunction(lookup.value)
-			? _invokeVariableLambda(lookup.value, arguments.state, arguments.node)
-			: _toString(lookup.value);
-		return { found: len(name) > 0, name: name };
+		return arrayToList(traversal.output.chunks, "");
 	}
 
 	private void function _checkDepth(required struct node, required struct state, required string name) {
@@ -208,38 +171,6 @@ component {
 	}
 
 	/**
-	 * Resolve an inclusion and check depth before calling its provider. Missing names render
-	 * nothing. Invalid source values raise Stubble.PartialException.
-	 *
-	 * @node Compiled partial or parent tag.
-	 * @state Current context, source map and active expansion depth.
-	 */
-	private struct function _resolveTemplate(required struct node, required struct state) {
-		var resolvedName = _resolvePartialName(arguments.node, arguments.state);
-		if (!resolvedName.found || !structKeyExists(arguments.state.partials, resolvedName.name)) {
-			return { found: false, name: "", template: "" };
-		}
-
-		_checkDepth(arguments.node, arguments.state, resolvedName.name);
-		var templateValue = arguments.state.partials[resolvedName.name];
-		if (!isNull(local.templateValue) && isCustomFunction(templateValue)) {
-			templateValue = templateValue();
-		}
-		if (isNull(local.templateValue) || !isInstanceOf(templateValue, "java.lang.String")) {
-			throw(
-				type = "Stubble.PartialException",
-				message = "Partial or parent '#resolvedName.name#' requires a string or a provider returning a string."
-			);
-		}
-
-		return {
-			found: true,
-			name: resolvedName.name,
-			template: templateValue
-		};
-	}
-
-	/**
 	 * Schedule the section body or append a section lambda result directly. Inverted
 	 * sections keep the surrounding context. Lists reuse one frame across items.
 	 *
@@ -262,17 +193,13 @@ component {
 
 		if (arguments.node.type == "inverted") {
 			if (!truthy) {
-				arrayAppend(arguments.traversal.frames, { nodes: arguments.node.children, nextNode: 1 });
+				arrayAppend(arguments.traversal.frames, { nodes: arguments.node.children, nextNode: 1, state: arguments.state });
 			}
 			return;
 		}
 
 		if (isCustomFunction(value)) {
-			arrayAppend(arguments.traversal.outputChunks, _invokeSectionLambda(
-				value,
-				arguments.node,
-				arguments.state
-			));
+			_enterLambda(value, arguments.node, arguments.state, arguments.traversal);
 			return;
 		}
 
@@ -282,6 +209,7 @@ component {
 
 		var items = isQuery(value) || isArray(value) ? value : [value];
 		var frame = {
+			state: arguments.state,
 			nodes: arguments.node.children,
 			nextNode: 1,
 			items: items,
@@ -313,16 +241,42 @@ component {
 	}
 
 	/**
-	 * Render a partial or parent with the current data. Parents collect overrides from the
-	 * caller and forward inherited overrides along the layout chain.
+	 * Resolve an inclusion once. A dynamic lambda can schedule a template whose
+	 * rendered output supplies the name when traversal resumes here.
 	 *
-	 * @node Inclusion tag with its name and expansion indentation.
-	 * @state Enclosing contexts, partials and inherited overrides.
+	 * @node Compiled inclusion tag.
+	 * @state Caller state for lookup and depth checks.
+	 * @traversal Frames and current output buffer.
+	 * @resolvedName Name returned by a completed dynamic lambda, if any.
 	 */
-	private string function _renderInclusion(required struct node, required struct state) {
-		var resolved = _resolveTemplate(arguments.node, arguments.state);
-		if (!resolved.found) {
-			return "";
+	private void function _enterInclusion(required struct node, required struct state, required struct traversal, string resolvedName) {
+		var name = arguments.node.name;
+		if (!isNull(arguments.resolvedName)) {
+			name = arguments.resolvedName;
+		} else if (structKeyExists(arguments.node, "dynamicName")) {
+			var lookup = variables._contextResolver.lookup(arguments.node.dynamicName, arguments.state.contextStack, arguments.node.nameParts);
+			if (!lookup.found || isNull(lookup.value)) {
+				return;
+			}
+			if (isCustomFunction(lookup.value)) {
+				_enterLambda(lookup.value, arguments.node, arguments.state, arguments.traversal);
+				return;
+			}
+			name = _toString(lookup.value);
+		}
+		if (!len(name) || !structKeyExists(arguments.state.partials, name)) {
+			return;
+		}
+		_checkDepth(arguments.node, arguments.state, name);
+		var templateValue = arguments.state.partials[name];
+		if (!isNull(local.templateValue) && isCustomFunction(templateValue)) {
+			templateValue = templateValue();
+		}
+		if (isNull(local.templateValue) || !isInstanceOf(templateValue, "java.lang.String")) {
+			throw(
+				type = "Stubble.PartialException",
+				message = "Partial or parent '#name#' requires a string or a provider returning a string."
+			);
 		}
 
 		var inclusionState = arguments.state;
@@ -337,21 +291,20 @@ component {
 		}
 
 		var indent = arguments.node.expansionIndent;
-		return _renderTemplate(
-			_indentSource(resolved.template, indent), inclusionState, "{{", "}}", resolved.name, len(indent)
-		);
+		arrayAppend(arguments.traversal.frames, _templateFrame(
+			_indentSource(templateValue, indent), inclusionState, "{{", "}}", name, len(indent)
+		));
 	}
 
 	/**
-	 * Schedule a simple default body on the current traversal or render a replacement or
-	 * reindented body separately. A replacement hides its own override while retaining other
-	 * overrides.
+	 * Schedule a block with its defining source. A replacement hides its own
+	 * override while retaining other overrides.
 	 *
 	 * @node Block at the expansion site.
 	 * @state Current context and available block definitions.
-	 * @traversal Pending frames for inline defaults. Separately rendered blocks return their text.
+	 * @traversal Pending frames and current output buffer.
 	 */
-	private string function _renderBlock(required struct node, required struct state, required struct traversal) {
+	private void function _enterBlock(required struct node, required struct state, required struct traversal) {
 		var overridden = structKeyExists(arguments.state.blockOverrides, arguments.node.blockKey);
 		var sourceNode = overridden
 			? arguments.state.blockOverrides[arguments.node.blockKey].node
@@ -369,11 +322,8 @@ component {
 
 		if (!len(arguments.node.trailingLineBreak) && !sourceNode.recompile &&
 			!len(sourceNode.definitionIndent) && !len(arguments.node.expansionIndent)) {
-			if (overridden) {
-				return _renderNodes(sourceNode.children, blockState);
-			}
-			arrayAppend(arguments.traversal.frames, { nodes: sourceNode.children, nextNode: 1 });
-			return "";
+			arrayAppend(arguments.traversal.frames, { nodes: sourceNode.children, nextNode: 1, state: blockState });
+			return;
 		}
 
 		var blockTemplate = Compiler::body(sourceNode);
@@ -383,91 +333,53 @@ component {
 		var blockNodes = _compile(blockTemplate, sourceNode.renderOpenDelimiter, sourceNode.renderCloseDelimiter);
 		var bodyState = structCopy(blockState);
 		bodyState.origin = { block: sourceNode, parent: blockState.origin };
-		var renderedBlock = _renderNodes(blockNodes, bodyState);
-		if (len(arguments.node.trailingLineBreak) && len(renderedBlock) && !reFind("[\r\n]", right(blockTemplate, 1))) {
-			renderedBlock &= arguments.node.trailingLineBreak;
+		var frame = { nodes: blockNodes, nextNode: 1, state: bodyState };
+		if (len(arguments.node.trailingLineBreak) && !reFind("[\r\n]", right(blockTemplate, 1))) {
+			frame.lineBreak = arguments.node.trailingLineBreak;
+			frame.outerOutput = arguments.traversal.output;
+			arguments.traversal.output = { chunks: [] };
 		}
-
-		return renderedBlock;
+		arrayAppend(arguments.traversal.frames, frame);
 	}
 
-	// --- Lambda Handling ---
-
 	/**
-	 * Call an interpolation lambda without arguments. Its result uses the default
-	 * delimiters even if the enclosing template has changed them.
+	 * Section lambdas receive the original body and use the opening delimiters.
+	 * Interpolation and dynamic names use default delimiters. Capture nested output
+	 * only when it needs escaping or must become an inclusion name.
 	 *
-	 * @lambdaFn Callable resolved from an interpolation or dynamic inclusion name.
-	 * @state Enclosing render state for the returned template.
-	 * @node Calling tag used to report expansion errors.
+	 * @lambdaFn Callable from the current context.
+	 * @node Tag invoking the lambda.
+	 * @state Enclosing context and expansion depth.
+	 * @traversal Pending frames and current output buffer.
 	 */
-	private string function _invokeVariableLambda(required function lambdaFn, required struct state, required struct node) {
+	private void function _enterLambda(required function lambdaFn, required struct node, required struct state, required struct traversal) {
 		_checkDepth(arguments.node, arguments.state, arguments.node.name);
-		var result = arguments.lambdaFn();
-		if (isNull(local.result)) {
-			return "";
+		var section = arguments.node.type == "section";
+		var dynamic = structKeyExists(arguments.node, "dynamicName");
+		var escape = arguments.node.type == "variable";
+		var opener = section ? arguments.node.renderOpenDelimiter : "{{";
+		var closer = section ? arguments.node.renderCloseDelimiter : "}}";
+		var result = section ? arguments.lambdaFn(Compiler::body(arguments.node)) : arguments.lambdaFn();
+		var text = isNull(local.result) ? "" : _toString(result);
+		if (!find(opener, text)) {
+			if (dynamic) {
+				_enterInclusion(arguments.node, arguments.state, arguments.traversal, text);
+			} else {
+				arrayAppend(arguments.traversal.output.chunks, escape ? _escapeHtml(text) : text);
+			}
+			return;
 		}
 
-		return _renderLambdaResult(result, arguments.state, "{{", "}}", arguments.node.name);
-	}
-
-	/**
-	 * Pass the unrendered section body to the lambda and interpret its result with the
-	 * delimiters active at the opening tag.
-	 *
-	 * @lambdaFn Callable resolved from the section name.
-	 * @node Section with its source span and opening delimiters.
-	 * @state Enclosing render state for the returned template.
-	 */
-	private string function _invokeSectionLambda(
-		required function lambdaFn,
-		required struct node,
-		required struct state
-	) {
-		_checkDepth(arguments.node, arguments.state, arguments.node.name);
-		var result = arguments.lambdaFn(Compiler::body(arguments.node));
-		if (isNull(local.result)) {
-			return "";
+		var frame = _templateFrame(text, arguments.state, opener, closer, arguments.node.name);
+		if (dynamic || escape) {
+			frame.outerOutput = arguments.traversal.output;
+			arguments.traversal.output = { chunks: [] };
+			if (dynamic) {
+				frame.inclusion = arguments.node;
+				frame.caller = arguments.state;
+			}
 		}
-
-		return _renderLambdaResult(
-			result,
-			arguments.state,
-			arguments.node.renderOpenDelimiter,
-			arguments.node.renderCloseDelimiter,
-			arguments.node.name
-		);
-	}
-
-	/**
-	 * Convert a lambda result to text. If it contains an opening delimiter, evaluate it as a
-	 * nested template using the current contexts.
-	 *
-	 * @result Value returned by the lambda.
-	 * @state Enclosing render state.
-	 * @openDelimiter Opening delimiter for the returned text.
-	 * @closeDelimiter Closing delimiter for the returned text.
-	 * @name Lambda name used to identify the source in diagnostics.
-	 */
-	private string function _renderLambdaResult(
-		any result,
-		required struct state,
-		required string openDelimiter,
-		required string closeDelimiter,
-		required string name
-	) {
-		var rendered = _toString(arguments.result);
-		if (find(arguments.openDelimiter, rendered) == 0) {
-			return rendered;
-		}
-
-		return _renderTemplate(
-			rendered,
-			arguments.state,
-			arguments.openDelimiter,
-			arguments.closeDelimiter,
-			arguments.name
-		);
+		arrayAppend(arguments.traversal.frames, frame);
 	}
 
 	// --- Template Processing ---
@@ -483,7 +395,7 @@ component {
 	 * @sourceName Inclusion or lambda name for diagnostics.
 	 * @addedIndent Characters added per line by the inclusion site.
 	 */
-	private string function _renderTemplate(
+	private struct function _templateFrame(
 		required string template,
 		required struct state,
 		string openDelimiter = "{{",
@@ -503,7 +415,7 @@ component {
 		var nestedState = structCopy(arguments.state);
 		nestedState.depth = arguments.state.depth + 1;
 		nestedState.origin = { name: arguments.sourceName, addedIndent: arguments.addedIndent };
-		return _renderNodes(nestedAst, nestedState);
+		return { nodes: nestedAst, nextNode: 1, state: nestedState };
 	}
 
 	private array function _compile(
