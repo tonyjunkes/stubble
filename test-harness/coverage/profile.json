@@ -1,0 +1,9 @@
+{
+    "codeProfilerEnabled": true,
+    "classGenerationDirectory": "${user-dir}/.tmp/coverage-classes",
+    "mappings": {
+        "/tests": "${user-dir}/test-harness/tests",
+        "/testbox": "${user-dir}/test-harness/testbox",
+        "/models": "${user-dir}/models"
+    }
+}

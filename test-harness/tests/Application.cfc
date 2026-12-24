@@ -7,8 +7,6 @@ component{
 
 	// The name of the module used in cfmappings ,etc
 	request.MODULE_NAME = "stubble";
-	// The directory name of the module on disk. Usually, it's the same as the module name
-	request.MODULE_PATH = "stubble";
 
 	// APPLICATION CFC PROPERTIES
 	this.name 				= "#request.MODULE_NAME# Testing Suite";
@@ -23,17 +21,8 @@ component{
 	// Create testing mapping
 	this.mappings[ "/tests" ] = getDirectoryFromPath( getCurrentTemplatePath() );
 
-	// The application root
-	rootPath = REReplaceNoCase( this.mappings[ "/tests" ], "tests(\\|/)", "" );
-	this.mappings[ "/root" ]   			= rootPath;
-
-	// The module root path
-	moduleRootPath = REReplaceNoCase( rootPath, "#request.MODULE_PATH#(\\|/)test-harness(\\|/)", "" );
-	this.mappings[ "/moduleroot" ] 				= moduleRootPath;
-	this.mappings[ "/#request.MODULE_NAME#" ] 	= moduleRootPath & "#request.MODULE_PATH#";
-
-	// The models path for non-framework tests
-	this.mappings[ "/models" ] 					= moduleRootPath & "#request.MODULE_PATH#/models";
+	include "../mappings.cfm";
+	this.mappings[ "/models" ] = checkoutPath & "/models";
 
 	// ORM Definitions
 	/**
@@ -52,8 +41,16 @@ component{
 	};
 	**/
 
-	function onRequestStart( required targetPage ){
+	function onApplicationStart(){
+		// The TestBox 7.3 package can omit MockBox's empty generation directory.
+		var stubs = expandPath( "/testbox/system/stubs" );
+		if ( !directoryExists( stubs ) ) {
+			directoryCreate( stubs );
+		}
+		return true;
+	}
 
+	function onRequestStart( required targetPage ){
 		// Set a high timeout for long running tests
 		setting requestTimeout="9999";
 		// New ColdBox Virtual Application Starter

@@ -8,7 +8,7 @@
         "coldbox":"^8.1.0+34"
     },
     "devDependencies":{
-        "testbox":"^7.1.0+20"
+        "testbox":"7.3.0"
     },
     "installPaths":{
         "coldbox":"coldbox/",

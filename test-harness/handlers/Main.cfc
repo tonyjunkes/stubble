@@ -9,7 +9,7 @@ component{
 	any function index( event, rc, prc ){
 		prc.controllerRendered = variables.stubble.render(
 			template = "Controller rendered for {{name}}.",
-			view = { name : "ColdBox" }
+			data = { name : "ColdBox" }
 		);
 		prc.viewTemplate = "View helper rendered for {{name}}.";
 		prc.viewData = { name : "ColdBox" };

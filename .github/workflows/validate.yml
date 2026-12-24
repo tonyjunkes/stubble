@@ -1,0 +1,138 @@
+name: Compatibility
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.cfengine }} / ${{ matrix.fullNull && 'full null checks' || 'full suite' }}${{ matrix.experimental && ' (advisory)' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cfengine:
+          - lucee@6
+          - lucee@7
+          - lucee@8
+          - adobe@2023
+          - adobe@2025
+          - boxlang-cfml@1
+          - boxlang@1
+        fullNull: [false]
+        experimental: [false]
+        include:
+          - { cfengine: lucee@6, fullNull: true, experimental: false }
+          - { cfengine: lucee@7, fullNull: true, experimental: false }
+          - { cfengine: lucee@8, fullNull: true, experimental: false }
+          - { cfengine: adobe@2023, fullNull: true, experimental: false }
+          - { cfengine: adobe@2025, fullNull: true, experimental: false }
+          - { cfengine: lucee@be, fullNull: false, experimental: true }
+          - { cfengine: adobe@be, fullNull: false, experimental: true }
+          - { cfengine: boxlang@be, fullNull: false, experimental: true }
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: Ortus-Solutions/setup-commandbox@v2.0.1
+
+      - name: Install CommandBox BoxLang support
+        if: startsWith(matrix.cfengine, 'boxlang')
+        run: box install commandbox-boxlang
+
+      - name: Install dependencies
+        run: box run-script install:dependencies
+
+      - name: Start ${{ matrix.cfengine }} server
+        env:
+          FULL_NULL: ${{ matrix.fullNull }}
+        run: |
+          # Older CFConfig installations lack a Lucee 8 provider.
+          if [[ "${{ matrix.cfengine }}" == lucee@8 || "${{ matrix.cfengine }}" == lucee@be ]]; then
+            export BOX_CONFIG_MODULESEXCLUDE='["commandbox-cfconfig"]'
+          fi
+          # ColdBox 8 uses a computed key in ModuleService's param statement.
+          # Lucee 9 disables these expressions by default. Limit this to the advisory server.
+          if [[ "${{ matrix.cfengine }}" == lucee@be ]]; then
+            export LUCEE_VARIABLE_NAME_EXPRESSIONS=true
+          fi
+          # Each job has its own checkout. Keep engine-specific dependencies here.
+          engine="${{ matrix.cfengine }}"
+          case "$engine" in
+            adobe@*) box server set scripts.onServerInstall="cfpm install zip,debugger" ;;
+            boxlang-cfml@1) box server set scripts.onServerInitialInstall="install bx-compat-cfml --noSave" ;;
+            boxlang@*) box server set scripts.onServerInitialInstall="install bx-esapi --noSave" ;;
+          esac
+          if [[ "$engine" == boxlang@1 || "$engine" == boxlang-cfml@1 ]]; then
+            engine='boxlang@^1.0.0'
+          fi
+          box server start serverConfigFile=server.json cfengine="$engine" --noSaveSettings
+          curl --fail --retry 12 --retry-delay 5 --retry-connrefused http://127.0.0.1:8520/
+
+      - name: Check documented standalone and ColdBox examples
+        if: '!matrix.fullNull'
+        env:
+          STUBBLE_URL: http://127.0.0.1:8520
+        run: node --test test-harness/docs.test.mjs test-harness/examples.test.mjs
+
+      - name: Run full HTTP suite
+        if: '!matrix.fullNull'
+        env:
+          TARGET: ${{ matrix.cfengine }}
+        run: |
+          node --test tools/validation/verify-http.test.mjs
+          # Inspect the same run even on failures, preserving TestBox's exit status.
+          status=0
+          box testbox run outputFile=http-results.json || status=$?
+          node tools/validation/verify-http.mjs http-results.json "$TARGET"
+          exit "$status"
+
+      - name: Run focused HTTP null checks
+        if: matrix.fullNull
+        run: box testbox run bundles=tests.specs.unit.NullSpec
+
+      - name: Flag advisory failure
+        if: failure() && matrix.experimental
+        run: echo "::warning::Advisory validation failed for ${{ matrix.cfengine }}"
+
+  coverage:
+    name: Standalone model coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ortus-boxlang/setup-boxlang@1.8.0
+        with:
+          version: '1.20.0'
+      - uses: Ortus-Solutions/setup-commandbox@v2.0.1
+      - run: box run-script install:dependencies
+      - name: Measure production lines
+        run: |
+          boxlang --bx-config ./test-harness/coverage/profile.json ./test-harness/coverage/Run.bx
+          cat .artifacts/coverage/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: model-coverage
+          path: .artifacts/coverage/
+          if-no-files-found: error
+
+  consumers:
+    name: Production package consumers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: Ortus-Solutions/setup-commandbox@v2.0.1
+      - run: node --test tools/validation/verify-package.test.mjs

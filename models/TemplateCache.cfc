@@ -1,31 +1,33 @@
-component displayname="TemplateCache" implements="ITemplateCache" {
-	variables._templateCache = {};
-	variables._cacheLinks = {};
-	variables._cacheHeadKey = "";
-	variables._cacheTailKey = "";
-	variables._cacheMaxEntries = 200;
-	variables._cacheEnabled = true;
-	variables._cacheLockName = "Stubble.TemplateCache." & replace(createUUID(), "-", "", "all");
+component displayname="TemplateCache" {
+	// Java strings preserve case. Access order makes each successful get an LRU update.
+	variables._entries = createObject("java", "java.util.LinkedHashMap").init(
+		javaCast("int", 16), javaCast("float", 0.75), javaCast("boolean", true)
+	);
+	variables._generation = 0;
+	variables._pending = createObject("java", "java.util.HashMap").init();
+	variables._cacheLockName = "Stubble.TemplateCache." & createUUID();
+	variables._hits = 0;
+	variables._misses = 0;
+	variables._evictions = 0;
 
-	public void function configure(
-		boolean enabled = true,
-		numeric maxEntries = 200
-	) {
-		lock name=variables._cacheLockName type="exclusive" timeout="5" {
-			variables._cacheEnabled = arguments.enabled;
-			variables._cacheMaxEntries = max(1, int(arguments.maxEntries));
-
-			if (!variables._cacheEnabled) {
-				_resetState();
-			} else {
-				_evictIfNeeded();
-			}
-		}
+	public TemplateCache function init(boolean enabled = true, numeric maxEntries = 200) {
+		variables._cacheEnabled = arguments.enabled;
+		variables._cacheMaxEntries = arguments.maxEntries;
+		return this;
 	}
 
+	/**
+	 * Begin a new cache generation. Existing waiters still receive their result, but earlier
+	 * compilations cannot repopulate the cleared cache.
+	 */
 	public void function clear() {
 		lock name=variables._cacheLockName type="exclusive" timeout="5" {
-			_resetState();
+			variables._generation++;
+			variables._pending.clear();
+			variables._entries.clear();
+			variables._hits = 0;
+			variables._misses = 0;
+			variables._evictions = 0;
 		}
 	}
 
@@ -35,217 +37,91 @@ component displayname="TemplateCache" implements="ITemplateCache" {
 			stats = {
 				enabled: variables._cacheEnabled,
 				maxEntries: variables._cacheMaxEntries,
-				currentEntries: structCount(variables._templateCache)
+				currentEntries: variables._entries.size(),
+				hits: variables._hits,
+				misses: variables._misses,
+				evictions: variables._evictions
 			};
 		}
 		return stats;
 	}
 
+	/**
+	 * Reuse compiled nodes or compile outside the lock. Concurrent misses for the same key
+	 * in one generation share a result or failure. A disabled cache calls the compiler
+	 * directly.
+	 *
+	 * @template Exact source text, including case and whitespace.
+	 * @openDelimiter Initial opening delimiter in the cache key.
+	 * @closeDelimiter Initial closing delimiter in the cache key.
+	 * @parseFn Callback receiving the source and both delimiters and returning compiled nodes.
+	 */
 	public array function getOrSet(
 		required string template,
 		required string openDelimiter,
 		required string closeDelimiter,
 		required function parseFn
 	) {
-		var cacheKey = _buildKey(arguments.template, arguments.openDelimiter, arguments.closeDelimiter);
-		var cachedAst = [];
-		var hasCached = false;
-		var cacheEnabled = false;
-
-		lock name=variables._cacheLockName type="readonly" timeout="5" {
-			cacheEnabled = variables._cacheEnabled;
-			if (cacheEnabled) {
-				hasCached = structKeyExists(variables._templateCache, cacheKey);
-				if (hasCached) {
-					cachedAst = variables._templateCache[cacheKey];
-				}
-			}
-		}
-
-		if (!cacheEnabled) {
+		if (!variables._cacheEnabled) {
 			return arguments.parseFn(arguments.template, arguments.openDelimiter, arguments.closeDelimiter);
 		}
 
-		if (hasCached) {
-			lock name=variables._cacheLockName type="exclusive" timeout="5" {
-				if (variables._cacheEnabled && structKeyExists(variables._templateCache, cacheKey)) {
-					_touchKey(cacheKey);
-				}
-			}
-			return cachedAst;
-		}
-
-		var ast = arguments.parseFn(arguments.template, arguments.openDelimiter, arguments.closeDelimiter);
+		// Length prefixes keep arbitrary delimiters and source unambiguous.
+		var cacheKey = len(arguments.openDelimiter) & ":" & arguments.openDelimiter
+			& len(arguments.closeDelimiter) & ":" & arguments.closeDelimiter & arguments.template;
 		lock name=variables._cacheLockName type="exclusive" timeout="5" {
-			if (variables._cacheEnabled) {
-				if (!structKeyExists(variables._templateCache, cacheKey)) {
-					variables._templateCache[cacheKey] = ast;
-				}
-
-				_touchKey(cacheKey);
-				_evictIfNeeded();
+			if (variables._entries.containsKey(cacheKey)) {
+				variables._hits++;
+				return variables._entries.get(cacheKey);
 			}
-		}
-
-		return ast;
-	}
-
-	private void function _resetState() {
-		variables._templateCache = {};
-		variables._cacheLinks = {};
-		variables._cacheHeadKey = "";
-		variables._cacheTailKey = "";
-	}
-
-	private string function _buildKey(
-		required string template,
-		required string openDelimiter,
-		required string closeDelimiter
-	) {
-		return len(arguments.template) & ":" & hash(
-			arguments.openDelimiter & chr(0) & arguments.closeDelimiter & chr(0) & arguments.template,
-			"MD5"
-		);
-	}
-
-	private void function _touchKey(required string cacheKey) {
-		try {
-			if (!structKeyExists(variables._templateCache, arguments.cacheKey)) {
-				return;
-			}
-
-			if (!structKeyExists(variables._cacheLinks, arguments.cacheKey)) {
-				variables._cacheLinks[arguments.cacheKey] = {
-					prev: variables._cacheTailKey,
-					next: ""
+			variables._misses++;
+			var pending = {};
+			var owner = !variables._pending.containsKey(cacheKey);
+			if (owner) {
+				pending = {
+					generation: variables._generation,
+					ready: createObject("java", "java.util.concurrent.CountDownLatch").init(1)
 				};
-
-				_linkAtTail(arguments.cacheKey);
-				return;
-			}
-
-			if (variables._cacheTailKey == arguments.cacheKey) {
-				return;
-			}
-
-			var cacheLink = variables._cacheLinks[arguments.cacheKey];
-			var prevKey = structKeyExists(cacheLink, "prev") ? cacheLink.prev : "";
-			var nextKey = structKeyExists(cacheLink, "next") ? cacheLink.next : "";
-
-			if (len(prevKey) && structKeyExists(variables._cacheLinks, prevKey)) {
-				variables._cacheLinks[prevKey].next = nextKey;
+				variables._pending.put(cacheKey, pending);
 			} else {
-				variables._cacheHeadKey = nextKey;
+				pending = variables._pending.get(cacheKey);
 			}
-
-			if (len(nextKey) && structKeyExists(variables._cacheLinks, nextKey)) {
-				variables._cacheLinks[nextKey].prev = prevKey;
-			}
-
-			variables._cacheLinks[arguments.cacheKey].prev = variables._cacheTailKey;
-			variables._cacheLinks[arguments.cacheKey].next = "";
-
-			_linkAtTail(arguments.cacheKey);
-		} catch (any e) {
-			_rebuildLinksFromCache();
-		}
-	}
-
-	private void function _linkAtTail(required string cacheKey) {
-		if (len(variables._cacheTailKey) && structKeyExists(variables._cacheLinks, variables._cacheTailKey)) {
-			variables._cacheLinks[variables._cacheTailKey].next = arguments.cacheKey;
-		} else {
-			variables._cacheHeadKey = arguments.cacheKey;
 		}
 
-		variables._cacheTailKey = arguments.cacheKey;
-	}
+		// Waiters consume the original outcome even if the entry is evicted or cleared.
+		if (!owner) {
+			pending.ready.await();
+			if (structKeyExists(pending, "failure")) {
+				throw(object = pending.failure);
+			}
+			return pending.nodes;
+		}
 
-	private void function _removeKey(required string cacheKey) {
 		try {
-			if (structKeyExists(variables._cacheLinks, arguments.cacheKey)) {
-				var cacheLink = variables._cacheLinks[arguments.cacheKey];
-				var prevKey = structKeyExists(cacheLink, "prev") ? cacheLink.prev : "";
-				var nextKey = structKeyExists(cacheLink, "next") ? cacheLink.next : "";
-
-				if (len(prevKey) && structKeyExists(variables._cacheLinks, prevKey)) {
-					variables._cacheLinks[prevKey].next = nextKey;
-				} else {
-					variables._cacheHeadKey = nextKey;
+			pending.nodes = arguments.parseFn(arguments.template, arguments.openDelimiter, arguments.closeDelimiter);
+			lock name=variables._cacheLockName type="exclusive" timeout="5" {
+				if (pending.generation == variables._generation) {
+					variables._pending.remove(cacheKey);
+					variables._entries.put(cacheKey, pending.nodes);
+					if (variables._entries.size() > variables._cacheMaxEntries) {
+						// BoxLang's keySet() does not preserve the map's access order.
+						var oldest = variables._entries.entrySet().iterator().next().getKey();
+						variables._entries.remove(oldest);
+						variables._evictions++;
+					}
 				}
-
-				if (len(nextKey) && structKeyExists(variables._cacheLinks, nextKey)) {
-					variables._cacheLinks[nextKey].prev = prevKey;
-				} else {
-					variables._cacheTailKey = prevKey;
+			}
+			return pending.nodes;
+		} catch (any failure) {
+			pending.failure = failure;
+			lock name=variables._cacheLockName type="exclusive" timeout="5" {
+				if (pending.generation == variables._generation) {
+					variables._pending.remove(cacheKey);
 				}
-
-				structDelete(variables._cacheLinks, arguments.cacheKey);
 			}
-		} catch (any e) {
-			if (structKeyExists(variables._cacheLinks, arguments.cacheKey)) {
-				structDelete(variables._cacheLinks, arguments.cacheKey);
-			}
-			if (structCount(variables._templateCache)) {
-				_rebuildLinksFromCache();
-			} else {
-				variables._cacheLinks = {};
-				variables._cacheHeadKey = "";
-				variables._cacheTailKey = "";
-			}
-		}
-
-		if (structKeyExists(variables._templateCache, arguments.cacheKey)) {
-			structDelete(variables._templateCache, arguments.cacheKey);
-		}
-
-		if (!structCount(variables._templateCache)) {
-			variables._cacheLinks = {};
-			variables._cacheHeadKey = "";
-			variables._cacheTailKey = "";
-		}
-	}
-
-	private void function _rebuildLinksFromCache() {
-		variables._cacheLinks = {};
-		variables._cacheHeadKey = "";
-		variables._cacheTailKey = "";
-
-		var cacheKeys = structKeyArray(variables._templateCache);
-		for (var i = 1; i <= arrayLen(cacheKeys); i++) {
-			var cacheKey = cacheKeys[i];
-			variables._cacheLinks[cacheKey] = {
-				prev: variables._cacheTailKey,
-				next: ""
-			};
-			_linkAtTail(cacheKey);
-		}
-	}
-
-	private void function _evictIfNeeded() {
-		while (structCount(variables._templateCache) > variables._cacheMaxEntries) {
-			if (
-				!len(variables._cacheHeadKey) ||
-				!structKeyExists(variables._templateCache, variables._cacheHeadKey) ||
-				!structKeyExists(variables._cacheLinks, variables._cacheHeadKey)
-			) {
-				_rebuildLinksFromCache();
-			}
-
-			if (!len(variables._cacheHeadKey)) {
-				break;
-			}
-
-			var entryCountBeforeRemove = structCount(variables._templateCache);
-			_removeKey(variables._cacheHeadKey);
-
-			if (structCount(variables._templateCache) >= entryCountBeforeRemove) {
-				_rebuildLinksFromCache();
-				if (!len(variables._cacheHeadKey)) {
-					break;
-				}
-				_removeKey(variables._cacheHeadKey);
-			}
+			rethrow;
+		} finally {
+			pending.ready.countDown();
 		}
 	}
 }

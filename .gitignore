@@ -4,6 +4,10 @@
 # Artifacts and temp folders
 .artifacts
 .tmp
+/http-results.json
+/docs/release-*.md
+/test-harness/tests/perf/*.json
+/test-harness/tests/perf/[0-9]*/
 .DS_Store
 
 # Engine + Secrets

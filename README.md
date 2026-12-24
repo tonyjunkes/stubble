@@ -1,14 +1,12 @@
 # Stubble
 
-## Introduction
+Stubble renders Mustache templates in standalone CFML and ColdBox. Use
+`render()` for one request or `compile()` to reuse the same template with
+fresh data and partials. Each renderer owns a bounded, thread-safe cache.
 
-Stubble is a Mustache-inspired engine for rendering Mustache template syntax in CFML. It tokenizes templates, parses them into an AST, and renders against CFML data (view). When enabled, it also caches parsed templates in a thread-safe LRU cache.
-
-### Why?
-
-Why not? :D There have been a handful of Mustache options in the JVM world that can integrate with CFML applications (with some exceptions), but the goal was for a native implementation that aligns as close to complete with the syntax specs, and then build on top of it.
-
-The real experiment was that a vast majority of this project is built using AI Agents in an effort to test the capabilities of building functional, yet efficient CFML tooling in an ever-changing AI ecosystem.
+Upgrading from 1.0? Follow the [migration guide](docs/migration.md).
+See [Contributing](CONTRIBUTING.md) for local checks and design decisions.
+These links refer to the source checkout. Installed packages omit the guides.
 
 ## Requirements
 
@@ -22,7 +20,7 @@ The real experiment was that a vast majority of this project is built using AI A
 
 For a high-level overview of the syntax itself, see the [Mustache manual](https://mustache.github.io/mustache.5.html).
 
-The initial implementation of Stubble has put a good amount of focus on the existing [Mustache spec](https://github.com/mustache/spec) which includes some of the following tag types/features:
+Stubble tests the core and optional [Mustache v1.4.3 cases](https://github.com/mustache/spec/tree/v1.4.3/specs), including these features.
 
 - Variables (escaped and unescaped)
 - Sections and inverted sections
@@ -37,7 +35,7 @@ The initial implementation of Stubble has put a good amount of focus on the exis
 
 ## Installation
 
-Install the latest stable release from ForgeBox:
+Run this command from the application root. ColdBox discovers the module in `modules/stubble/` automatically. For standalone use, the examples assume that directory is under the webroot.
 
 ```bash
 box install stubble
@@ -45,71 +43,39 @@ box install stubble
 
 ## Usage
 
-Stubble supports being instantiated directly or used as a ColdBox module. The main API is the `render()` method which accepts a template string, view data, and optional partials.
+Both `stubble.render(template, data = {}, partials = {})` and the ColdBox helper `renderMustache(template, data = {}, partials = {})` accept named or positional arguments. Omitted data and partials each default to an empty struct.
 
-### Direct CFC Instance
+When upgrading to 2.0, replace named `view=` arguments with `data=`. Passing `view=` raises `Stubble.ArgumentException` even if you also pass `data=`. Positional calls keep the same order.
 
-```cfml
-<cfscript>
-stubble = new models.Stubble();
-template = "Hello {{name}}!";
-view = { name: "World" };
-result = stubble.render(template, view);
-writeOutput(result); // Outputs: Hello World!
-</cfscript>
-```
+### Standalone
 
-### In A ColdBox App
-
-#### From A Handler
-
-```javascript
-component {
-  property name="stubble" inject="Stubble@stubble";
-
-  any function index( event, rc, prc ) {
-    // Renders "Hello ColdBox!"
-    prc.greeting = variables.stubble.render(
-      template = "Hello {{name}}!",
-      view = { name : "ColdBox" }
-    );
-    event.setView( "main/index" );
-  }
-}
-```
-
-#### Using the Module Helper In A View
-
-```cfml
-<cfset template = "Hello {{name}}!">
-<cfset view = { name: "ColdBox" }>
-<!--- Outputs: Hello ColdBox! --->
-<cfoutput>#renderMustache(template, view)#</cfoutput>
-```
-
-### Templates
-
-Stubble renders template strings which contain any number of Mustache tags. File-based workflows read template and partial contents first and then pass those strings to `render()`.
+With the package installed under the webroot, render a greeting like this.
 
 ```cfml
 <cfscript>
-template = fileRead( expandPath( "./examples/templates/releaseReport.mustache" ) );
-partials = {
-    projectCard: fileRead( expandPath( "./examples/templates/partials/projectCard.mustache" ) )
-};
-result = stubble.render( template, view, partials );
-writeOutput( result );
+stubble = new modules.stubble.models.Stubble();
+writeOutput( stubble.render( "Hello {{name}}!", { name: "Ada & Co" } ) );
 </cfscript>
 ```
+
+The result is `Hello Ada &amp; Co!`. The [standalone examples](docs/standalone.md)
+use `new models.Stubble()` because their application maps `/models` to the checkout.
+That shortcut requires your own mapping.
+
+### ColdBox
+
+Inject `property name="stubble" inject="Stubble@stubble";` in a handler and call
+`variables.stubble.render(template, data)`. In a view, use `renderMustache(template, data)`.
+See the [ColdBox example](docs/coldbox.md) or [run both applications](#examples).
 
 ### Variables
 
-View:
+Data:
 
 ```javascript
 {
   name: "Stubble",
-  version: "1.0.0"
+  version: "2.0.0"
 }
 ```
 
@@ -122,12 +88,23 @@ Template:
 Output:
 
 ```
-Stubble v1.0.0
+Stubble v2.0.0
 ```
 
 #### Dotted Names
 
-View:
+`{{.}}` selects the current context. For `{{user.name}}`, Stubble searches
+outward for `user`, then looks up `name` only on that user. A retained null
+shadows outer values and renders as blank. If the runtime discards the key
+entirely during assignment or JSON deserialization, it behaves like any other
+missing key and the search continues outward.
+
+Array positions start at one. Use `{{engines.2.name}}` for the second engine.
+Zero, leading zeros, signs, exponents and out-of-range positions are missing.
+A dot separates path segments, so `1.5` is two lookups. Structs keep their
+native key and case rules, including literal keys such as `01` and `+1`.
+
+Data:
 
 ```javascript
 {
@@ -143,7 +120,7 @@ Template:
 
 ```mustache
 {{#engines}}
-  {{name}} by {{org}}
+{{name}} by {{org}}
 {{/engines}}
 ```
 
@@ -155,13 +132,42 @@ Lucee by Lucee Association
 BoxLang by Ortus Solutions
 ```
 
+### Rendering values
+
+Ordinary tags escape `&`, `<`, `>`, `"`, `'` and `/` as `&amp;`, `&lt;`, `&gt;`,
+`&quot;`, `&#x27;` and `&#x2f;`. Both `{{{value}}}` and `{{&value}}` skip escaping.
+All three forms preserve strings, render numbers as numeric text and use lowercase
+`true` and `false`. Missing values, nulls, arrays, structs, queries and unsupported
+objects insert empty text. Java UUIDs use their standard hyphenated form.
+
+Timestamps use the active offset and whole seconds, such as
+`2024-12-03T09:05:36-05:00` or `2024-12-03T14:05:36Z`. Date-like strings stay
+strings. Some engines return a full timestamp from `createDate()` or `createTime()`.
+Stubble preserves distinct date-only and time-only values when the runtime exposes
+them. Use Java `LocalDate` or `LocalTime` for portable `2024-12-03` or `09:05:36` output.
+
+### Queries and components
+
+A section such as `{{#people}}{{name}}{{/people}}` visits each query row in
+order. Use column names inside the section. Rendering leaves the query
+cursor unchanged. A null array item keeps its position and prints as blank.
+
+For a CFC, `{{name}}` reads a public field first, then tries public `getName()`
+and `isName()` accessors with zero declared arguments. Generated and inherited
+getters work too. A null getter prints nothing and masks outer values.
+Templates cannot call arbitrary methods. Supply closures explicitly for lambdas.
+
 ### Sections
+
+Missing values, null, boolean false, numeric zero, empty strings, empty arrays
+and empty queries are falsey. Empty structs and every nonempty string are truthy, including whitespace,
+`"no"`, `"false"` and `"0"`.
 
 > A note on sections in CFML:
 > - Native Mustache syntax in `.mustache` files works as expected.
 > - Inside `.cfc` and `.cfm` string literals, a literal `#` must be escaped as `##`, so native Mustache section syntax appears in source as `{{##people}}`.
 
-View:
+Data:
 
 ```javascript
 {
@@ -177,7 +183,7 @@ Template:
 
 ```mustache
 {{#engines}}
-  {{name}}
+{{name}}
 {{/engines}}
 ```
 
@@ -191,7 +197,7 @@ BoxLang
 
 #### Implicit Iterator
 
-View:
+Data:
 
 ```javascript
 {
@@ -207,7 +213,7 @@ Template:
 
 ```mustache
 {{#engines}}
-  {{.}}
+{{.}}
 {{/engines}}
 ```
 
@@ -221,9 +227,30 @@ BoxLang
 
 ### Lambdas
 
+Stubble calls an interpolation lambda with no arguments. It renders the returned
+source in the current context using `{{ }}`, even inside alternate delimiters.
+Ordinary interpolation escapes the rendered result. Triple braces and `{{&name}}`
+insert it directly.
+
+A section lambda receives one argument, the exact text between the opening and
+closing tags. Its result renders in the current context using the delimiters
+that opened the section. Each occurrence calls the function again, including
+when you reuse a compiled template. Inverted sections skip functions entirely.
+
+When migrating from 1.x, capture application values in a closure or return tags
+that look them up. Replace calls to the injected render callback with returned
+template source. For example, this section wraps the body before Stubble renders it.
+
+```cfml
+stubble.render("{{##wrap}}Hello {{name}}{{/wrap}}", {
+  name: "Ada",
+  wrap: function(body) { return "[" & arguments.body & "]"; }
+}); // [Hello Ada]
+```
+
 #### Function Expression
 
-View:
+Data:
 
 ```javascript
 {
@@ -248,7 +275,7 @@ Hello World
 
 #### Arrow Function Expression
 
-View:
+Data:
 
 ```javascript
 {
@@ -296,57 +323,60 @@ Use parent templates with block overrides to compose layouts while keeping rende
 
 ## Examples
 
-There are runnable examples included in the `examples/` directory that demonstrate various features of Stubble, including basic variable interpolation, sections, partials, lambdas, and file-based templates. You can access these examples by starting a local server pointed to the project root and navigating to `http://127.0.0.1:8520/examples/index.cfm`.
+From a fresh source checkout, run these commands in the repository root with
+CommandBox, Java 21 and Node.js 22+. The server uses `test-harness/` as its
+webroot. The port override keeps this run separate from the usual test server.
 
-- `examples/index.cfm` lists the shipped demos.
-- `examples/basic-demo.cfm` shows variables, sections, partials, lambdas, and cache stats.
-- `examples/file-template-partial-demo.cfm` shows file-backed templates and partials with nested data.
+```sh
+box run-script install:dependencies
+box server start serverConfigFile=server.json name=stubble-examples port=8637 --noSaveSettings
+node --test test-harness/examples.test.mjs
+```
+
+Open the [standalone greeting](http://127.0.0.1:8637/standalone/index.cfm)
+or the [ColdBox handler and view](http://127.0.0.1:8637/index.cfm?event=examples.index).
+The [standalone guide](docs/standalone.md) also links to compiled reuse, query
+rows, file partials, inheritance and lambdas. The checks compare every response
+byte, including escaping and final line feeds. CI sets `STUBBLE_URL` to the
+harness origin on port 8520. The production package excludes the examples.
+
+Stop the example server with `box server stop name=stubble-examples`.
+
+## Renderer settings
+
+Use `new modules.stubble.models.Stubble()` for the defaults shown below. Each renderer owns its cache and keeps its settings for its lifetime. When creating the component manually with `createObject("component", "modules.stubble.models.Stubble")`, call `.init()` once with the same options.
+
+```cfml
+renderer = new modules.stubble.models.Stubble(
+    cacheEnabled = true,
+    cacheMaxEntries = 200,
+    maxExpansionDepth = 64
+);
+```
+
+In ColdBox, set these options in `moduleSettings.stubble` before startup. The module constructs one renderer for injection and the global helper. Supply a boolean for `cacheEnabled` and positive whole numbers for both limits. Invalid settings raise `Stubble.ConfigurationException`.
+
+Root rendering starts at depth zero. Active partials, parents and lambdas
+share `maxExpansionDepth` (64 by default). Siblings reuse depth. Ordinary
+sections and rows cost none. Stubble raises `Stubble.ExpansionDepthException`
+before invoking a provider or lambda beyond the limit.
+
+Malformed templates raise `Stubble.SyntaxException` with a source location.
+Partials and parents accept source strings or zero-argument providers returning
+strings. Invalid values raise `Stubble.PartialException`.
 
 ## Public API
 
 - `render( required string template, any data = {}, struct partials = {} )`
   Renders a template string against the supplied data and partial map.
-- `tokenize( required string template, string openDelimiter = "{{", string closeDelimiter = "}}" )`
-  Returns low-level tokens and supports custom starting delimiters.
-- `parse( required array tokens, required string template )`
-  Parses tokens into the AST used by the renderer.
-- `configureCache( boolean enabled = true, numeric maxEntries = 200 )`
-  Enables or disables the cache and sets the maximum LRU size. Values below `1` are normalized to `1`.
-- `clearCache()`
-  Removes all cached parsed templates.
-- `getCacheStats()`
-  Returns `enabled`, `maxEntries`, and `currentEntries`.
-
-
-## Testing
-
-Tests are located in the `test-harness/tests/specs/` directory and are written with TestBox in a BDD style, covering both unit and integration scenarios for the standalone engine, official Mustache specs, and ColdBox module.
-
-The recommended way to run tests is via CommandBox and the provided server configs (configured to run on port `8520`). Once dependencies have been installed and the server is running, navigate to `http://127.0.0.1:8520/tests/runner.cfm` or run `box testbox run`.
-
-### Install Dependencies
-
-```bash
-box run-script install:dependencies
-```
-
-### Start From Server Config JSON
-
-```bash
-box server start serverConfigFile="server-lucee@7.json"
-```
-
-The following supported server configs are available in the root of the repository:
-
-- `server-adobe@2023.json`
-- `server-adobe@2025.json`
-- `server-adobe@be.json`
-- `server-lucee@6.json`
-- `server-lucee@7.json`
-- `server-lucee@be.json`
-- `server-boxlang-cfml@1.json`
-- `server-boxlang@1.json`
-- `server-boxlang@be.json`
+- `compile( required string template )` validates the root source and returns a
+  reusable compiled template. Its `render( any data = {}, struct partials = {} )`
+  checks included source when reached. Pass strings or zero-argument functions
+  returning strings as partials.
+- `clearCache()` removes compiled entries and resets statistics. Existing
+  compiled templates remain usable.
+- `getCacheStats()` returns a snapshot with `enabled`, `maxEntries`,
+  `currentEntries`, `hits`, `misses` and `evictions`.
 
 ## Acknowledgments
 

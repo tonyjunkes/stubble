@@ -40,6 +40,8 @@
 			development = "localhost,127\.0\.0\.1"
 		};
 
+		moduleSettings = { stubble : { cacheMaxEntries : 7 } };
+
 		// Module Directives
 		modules = {
 			// An array of modules names to load, empty means all of them
@@ -76,12 +78,21 @@
 	 * Load the Module you are testing
 	 */
 	function afterAspectsLoad( event, interceptData, rc, prc ){
+		loadStubble();
+	}
 
-		controller.getModuleService()
-			.registerAndActivateModule(
-				moduleName 		= request.MODULE_NAME,
-				invocationPath 	= "moduleroot"
-			);
+	function loadStubble(){
+		// ColdBox requires a physical directory named after the module.
+		var moduleService = controller.getModuleService();
+		moduleService.registerModule( moduleName = request.MODULE_NAME, invocationPath = "root.fixtures", force = true );
+
+		// Resolve models and helpers from the checkout before activation.
+		var moduleConfig = controller.getSetting( "modules" )[ request.MODULE_NAME ];
+		moduleConfig.mapping = "/#request.MODULE_NAME#";
+		moduleConfig.path = expandPath( moduleConfig.mapping );
+		moduleConfig.classMapping = request.MODULE_NAME;
+		moduleConfig.modelsPhysicalPath = moduleConfig.path & "/models";
+		moduleService.activateModule( request.MODULE_NAME );
 
         // Reload the renderer in case we have module helpers
         controller.getRenderer().startup()

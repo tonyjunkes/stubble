@@ -1,0 +1,82 @@
+component {
+  public any function run() {
+    var input = deserializeJSON(toString(getHttpRequestData().content));
+    var clock = createObject("java", "java.lang.System");
+    var runtime = createObject("java", "java.lang.Runtime").getRuntime();
+    if (input.action == "setup") {
+      var renderer = createObject("component", "models.Stubble");
+      if (structKeyExists(renderer, "configureCache")) {
+        // Tagged 1.0.0 exposes only post-construction cache configuration.
+        renderer.init();
+        renderer.configureCache(input.mode != "disabled", 200);
+      } else {
+        renderer.init(cacheEnabled = input.mode != "disabled", cacheMaxEntries = 200);
+      }
+      server.stubbleBench = {
+        renderer: renderer,
+        gate: createObject("java", "java.util.concurrent.CyclicBarrier").init(javaCast("int", input.workers))
+      };
+      var version = structKeyExists(server, "boxlang") ? server.boxlang.version : server.coldfusion.productVersion;
+      if (structKeyExists(server, "lucee")) version = server.lucee.version;
+
+      return [version, clock.getProperty("java.runtime.version"), runtime.maxMemory(), runtime.availableProcessors()];
+    }
+
+    var shared = server.stubbleBench;
+    if (input.action == "prepare") {
+      shared.compiled = shared.renderer.compile(input.source);
+      return true;
+    }
+    if (input.action == "clear") {
+      shared.renderer.clearCache();
+      return true;
+    }
+    var bean = createObject("java", "java.lang.management.ManagementFactory").getPlatformMBeanServer();
+    var threadBean = createObject("java", "javax.management.ObjectName").init("java.lang:type=Threading");
+    var measure = true;
+    try {
+      bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes");
+    } catch (any unavailable) {
+      measure = false;
+    }
+    var rows = [];
+    for (var item in input.items) {
+      if (input.mode == "cold" || input.mode == "compile") shared.renderer.clearCache();
+      if (input.workload == "lambda") {
+        item.data.wrap = function(text) {
+          return "[" & arguments.text & "]";
+        };
+      }
+      if (input.workers > 1) {
+        shared.gate.await(javaCast("long", 10), createObject("java", "java.util.concurrent.TimeUnit").SECONDS);
+      }
+      if (input.mode == "compile") {
+        var before = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") : 0;
+        var start = clock.nanoTime();
+        var handle = shared.renderer.compile(item.source);
+        var finish = clock.nanoTime();
+        var bytes = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") - before : -1;
+        // Verify this specific handle after stopping both counters.
+        arrayAppend(rows, [start, finish, bytes, handle.render(item.data, item.partials)]);
+        continue;
+      }
+      if (input.mode == "compiled") {
+        var before = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") : 0;
+        var start = clock.nanoTime();
+        var result = shared.compiled.render(item.data, item.partials);
+        var finish = clock.nanoTime();
+        var bytes = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") - before : -1;
+        arrayAppend(rows, [start, finish, bytes, result]);
+        continue;
+      }
+      var before = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") : 0;
+      // Positional calls keep the timed operation identical across the 1.0.0 argument rename.
+      var start = clock.nanoTime();
+      var result = shared.renderer.render(item.source, item.data, item.partials);
+      var finish = clock.nanoTime();
+      var bytes = measure ? bean.getAttribute(threadBean, "CurrentThreadAllocatedBytes") - before : -1;
+      arrayAppend(rows, [start, finish, bytes, result]);
+    }
+    return rows;
+  }
+}

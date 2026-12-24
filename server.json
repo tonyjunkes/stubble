@@ -1,0 +1,20 @@
+{
+    "name": "stubble",
+    "app": {
+        "cfengine": "lucee@7"
+    },
+    "web": {
+        "http": {
+            "port": "8520"
+        },
+        "rewrites": {
+            "enable": true
+        },
+        "webroot": "test-harness"
+    },
+    "openBrowser": false,
+    "JVM": {
+        "heapSize": "768",
+        "javaVersion": "openjdk21_jre"
+    }
+}

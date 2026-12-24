@@ -13,7 +13,7 @@ component extends="testbox.system.BaseSpec" {
 					var result = variables.resolver.lookup( ".", [ "root", "current" ] );
 
 					expect( result.found ).toBeTrue();
-					expect( result.value ).toBe( "current" );
+					expect( result.value ).toBeWithCase( "current" );
 				} );
 
 				it( "falls back through parent contexts for simple names", function(){
@@ -26,7 +26,7 @@ component extends="testbox.system.BaseSpec" {
 					);
 
 					expect( result.found ).toBeTrue();
-					expect( result.value ).toBe( "Team" );
+					expect( result.value ).toBeWithCase( "Team" );
 				} );
 
 				it( "resolves dotted names from the nearest context with the first part", function(){
@@ -39,7 +39,29 @@ component extends="testbox.system.BaseSpec" {
 					);
 
 					expect( result.found ).toBeTrue();
-					expect( result.value ).toBe( "Ada" );
+					expect( result.value ).toBeWithCase( "Ada" );
+				} );
+
+				it( "selects the current item and searches outward only for the first segment", function(){
+					var engine = new models.Stubble();
+					var data = {
+						person: { name: "outer" },
+						team: { name: "team" },
+						child: { person: {}, items: [ "current" ] }
+					};
+					var source = "{{##child}}{{##items}}{{.}}|{{TEAM.name}}|{{person.name}}{{/items}}{{/child}}";
+					expect( engine.render( source, data ) ).toBeWithCase( "current|team|" );
+					expect( engine.compile( source ).render( data ) ).toBeWithCase( "current|team|" );
+				} );
+
+				it( "accepts only canonical in-range array indexes while preserving literal struct keys", function(){
+					var engine = new models.Stubble();
+					var data = { items: [ "one", "two" ], keys: { "01": "a", "+1": "b", "1e0": "c" } };
+					var source = "{{items.1}}{{items.2}}|{{items.0}}{{items.01}}{{items.+1}}{{items.1e0}}" &
+						"{{items.-1}}{{items.1.5}}{{items.3}}{{items.999999999999999999999}}|" &
+						"{{keys.01}}{{keys.+1}}{{keys.1e0}}";
+					expect( engine.render( source, data ) ).toBeWithCase( "onetwo||abc" );
+					expect( engine.compile( source ).render( data ) ).toBeWithCase( "onetwo||abc" );
 				} );
 
 				it( "resolves numeric array indexes in dotted paths", function(){
@@ -56,7 +78,7 @@ component extends="testbox.system.BaseSpec" {
 					);
 
 					expect( result.found ).toBeTrue();
-					expect( result.value ).toBe( "Grace" );
+					expect( result.value ).toBeWithCase( "Grace" );
 				} );
 
 				it( "returns missing for broken dotted chains", function(){
@@ -66,7 +88,7 @@ component extends="testbox.system.BaseSpec" {
 					);
 
 					expect( result.found ).toBeFalse();
-					expect( result.value ).toBe( "" );
+					expect( result.value ).toBeWithCase( "" );
 				} );
 
 				it( "does not fall back when a dotted chain breaks after the first part resolves", function(){
@@ -79,7 +101,7 @@ component extends="testbox.system.BaseSpec" {
 					);
 
 					expect( result.found ).toBeFalse();
-					expect( result.value ).toBe( "" );
+					expect( result.value ).toBeWithCase( "" );
 				} );
 
 				it( "resolves CFC public fields", function(){
@@ -89,10 +111,10 @@ component extends="testbox.system.BaseSpec" {
 					var publicResult = variables.resolver.lookup( "person.role", [ { person: publicFixture } ] );
 
 					expect( publicResult.found ).toBeTrue();
-					expect( publicResult.value ).toBe( "Architect" );
+					expect( publicResult.value ).toBeWithCase( "Architect" );
 				} );
 
-				it( "resolves CFC generated accessors", function(){
+				it( "resolves explicit CFC accessors", function(){
 					var accessorFixture = createObject( "component", "tests.resources.AccessorLookupFixture" )
 						.init( "Grace" );
 
@@ -100,7 +122,7 @@ component extends="testbox.system.BaseSpec" {
 					var booleanResult = variables.resolver.lookup( "person.active", [ { person: accessorFixture } ] );
 
 					expect( getterResult.found ).toBeTrue();
-					expect( getterResult.value ).toBe( "Grace" );
+					expect( getterResult.value ).toBeWithCase( "Grace" );
 					expect( booleanResult.found ).toBeTrue();
 					expect( booleanResult.value ).toBeTrue();
 				} );
@@ -111,11 +133,11 @@ component extends="testbox.system.BaseSpec" {
 					var result = variables.resolver.lookup( "person.missing", [ { person: fixture } ] );
 
 					expect( result.found ).toBeFalse();
-					expect( result.value ).toBe( "" );
+					expect( result.value ).toBeWithCase( "" );
 				} );
 
 				it( "rethrows errors from resolved function values when rendered as lambdas", function(){
-					var stubble = createObject( "component", "models.Stubble" );
+					var stubble = new models.Stubble();
 
 					expect( function(){
 						stubble.render(

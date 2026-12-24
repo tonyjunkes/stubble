@@ -36,16 +36,7 @@ component{
 	// COLDBOX APPLICATION KEY OVERRIDE
 	COLDBOX_APP_KEY 		    = "";
 
-    // Mappings
-	this.mappings[ "/root" ] = COLDBOX_APP_ROOT_PATH;
-
-	// Map back to its root
-	moduleRootPath 	= REReplaceNoCase( this.mappings[ "/root" ], "#request.MODULE_NAME#(\\|/)test-harness(\\|/)", "" );
-	modulePath 		= REReplaceNoCase( this.mappings[ "/root" ], "test-harness(\\|/)", "" );
-
-	// Module Root + Path Mappings
-	this.mappings[ "/moduleroot" ] = moduleRootPath;
-	this.mappings[ "/#request.MODULE_NAME#" ] = modulePath;
+	include "mappings.cfm";
 
 	// ORM definitions: ENABLE IF NEEDED
 	//this.datasource = "coolblog";

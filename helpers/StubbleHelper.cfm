@@ -1,9 +1,5 @@
 <cfscript>
-	string function renderMustache(required string template, any view = {}, struct partials = {}) {
-		return wirebox.getInstance("Stubble@stubble").render(
-			template = arguments.template,
-			view = arguments.view,
-			partials = arguments.partials
-		);
+	string function renderMustache(required string template, any data = {}, struct partials = {}) {
+		return wirebox.getInstance("Stubble@stubble").render(argumentCollection = arguments);
 	}
 </cfscript>

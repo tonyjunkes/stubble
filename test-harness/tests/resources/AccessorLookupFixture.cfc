@@ -1,4 +1,6 @@
-component {
+component accessors="true" {
+	property name="country";
+	variables.country = "France";
 	variables.personName = "";
 
 	public AccessorLookupFixture function init(required string name) {

@@ -1,0 +1,83 @@
+class {
+    function main( args = [] ) {
+        var root = new java:java.io.File( "." ).getCanonicalPath()
+        var output = root & "/.artifacts/coverage"
+        if ( directoryExists( output ) ) {
+            directoryDelete( output, true )
+        }
+        directoryCreate( output, true )
+        var suite = new testbox.system.TestBox(
+            directories = [ "tests.specs.unit", "tests.specs.integration" ],
+            reporter = "console",
+            options = { coverage: {
+                enabled: true,
+                pathToCapture: root,
+                whitelist: "/models/**",
+                cobertura: { XMLOutputPath: output & "/cobertura.xml" },
+                lcov: { outputPath: output & "/lcov.info" },
+                browser: { outputDir: output & "/html" }
+            } }
+        )
+        suite.run()
+        var result = suite.getResult()
+        if ( result.getTotalFail() || result.getTotalError() ) {
+            throw( message = "Standalone tests failed" )
+        }
+        for ( var group in [ "unit", "integration" ] ) {
+            var ran = false
+            for ( var bundle in result.getBundleStats() ) {
+                if ( bundle.path.startsWith( "tests.specs." & group & "." ) && bundle.totalPass ) {
+                    ran = true
+                    break
+                }
+            }
+            if ( !ran ) {
+                throw( message = "No passing tests in " & group )
+            }
+        }
+        if ( !result.getCoverageEnabled() ) {
+            throw( message = "Coverage disabled. Use the coverage profile." )
+        }
+        var coverage = result.getCoverageData()
+        var missing = []
+        for ( var path in directoryList( root & "/models", true, "path", "*.cfc" ) ) {
+            missing.append( replace( path.mid( root.len() + 2 ), "\", "/", "all" ) )
+        }
+        for ( var row in coverage.qryData ) {
+            if ( !missing.find( row.relativeFilePath ) ) {
+                throw( message = "Unexpected or duplicate model: " & row.relativeFilePath )
+            }
+            missing.delete( row.relativeFilePath )
+            if ( len( row.compileError ) || row.numExecutableLines <= 0 ) {
+                throw( message = "No executable coverage for " & row.relativeFilePath & " " & row.compileError )
+            }
+        }
+        if ( missing.len() ) {
+            throw( message = "Missing coverage: " & missing.toList() )
+        }
+        if ( !coverage.stats.totalCoveredLines ) {
+            throw( message = "No covered lines" )
+        }
+
+        var lcov = fileRead( output & "/lcov.info" ).replace( char( 13 ), "", "all" )
+        var xml = fileRead( output & "/cobertura.xml" )
+        var index = fileRead( output & "/html/index.html" )
+        var summary = [
+            "Model | Covered | Executable",
+            "--- | ---: | ---:"
+        ]
+        for ( var row in coverage.qryData ) {
+            var model = row.relativeFilePath
+            if ( !lcov.contains( "/" & model & char( 10 ) ) ||
+                !xml.contains( 'filename="' & model & '"' ) ||
+                !index.contains( 'href="' & model & '.html"' ) ||
+                !getFileInfo( output & "/html/" & model & ".html" ).size ) {
+                throw( message = "Incomplete reports for " & model )
+            }
+            summary.append( model & " | " & row.numCoveredLines & " | " & row.numExecutableLines )
+        }
+        summary.append( "Total | " & coverage.stats.totalCoveredLines & " | " & coverage.stats.totalExecutableLines )
+        println( summary.toList( char( 10 ) ) )
+        fileWrite( output & "/summary.md", summary.toList( char( 10 ) ) & char( 10 ) )
+    }
+}
